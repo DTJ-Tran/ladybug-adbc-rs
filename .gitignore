@@ -5,3 +5,10 @@ Cargo.lock
 /icebug/
 # Bundled shared liblbug (downloaded by scripts/download-liblbug.sh).
 /liblbug/
+# Local additions
+# the built server copied here by scripts (also listed in .git/info/exclude on one machine; this makes it shared)
+/output/
+# databases that the examples and tests create
+*.lbdb
+*.lbdb.wal
+.DS_Store

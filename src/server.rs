@@ -9,6 +9,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use crate::ladygraph::{self, TransactionError};
+
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use arrow_flight::flight_descriptor::DescriptorType;
@@ -93,6 +95,14 @@ pub struct LadybugFlightServer {
     db: Arc<lbug::Database>,
     prepared: Arc<Mutex<PreparedCache>>,
     location: String,
+    /// One write transaction at a time: Ladybug refuses a second writer instead of waiting for it.
+    write_lock: Arc<Mutex<()>>,
+    /// Bearer tokens. With neither set the server is open (`main` allows that only on a loopback address).
+    read_token: Option<String>,
+    write_token: Option<String>,
+    /// The stock behaviour: any Cypher, including writes, through plain queries. Writes there run more than once
+    /// and cannot be atomic across requests, so `main` turns this off and writers use the `transaction` action.
+    allow_raw_writes: bool,
 }
 
 impl LadybugFlightServer {
@@ -122,7 +132,49 @@ impl LadybugFlightServer {
             db: Arc::new(db),
             prepared: Arc::new(Mutex::new(PreparedCache::new())),
             location,
+            write_lock: Arc::new(Mutex::new(())),
+            read_token: None,
+            write_token: None,
+            allow_raw_writes: true,
         })
+    }
+
+    /// Require `authorization: Bearer <token>`. A read token allows reads; the write token allows everything.
+    pub fn with_tokens(mut self, read: Option<String>, write: Option<String>) -> Self {
+        self.read_token = read.filter(|t| !t.is_empty());
+        self.write_token = write.filter(|t| !t.is_empty());
+        self
+    }
+
+    /// Allow (the stock behaviour) or refuse writes sent as plain queries.
+    pub fn with_raw_writes(mut self, allow: bool) -> Self {
+        self.allow_raw_writes = allow;
+        self
+    }
+
+    /// Check the caller's bearer token. `write` is true for the `transaction` action.
+    #[allow(clippy::result_large_err)]
+    fn authorize<T>(&self, request: &Request<T>, write: bool) -> Result<(), Status> {
+        if self.read_token.is_none() && self.write_token.is_none() {
+            return Ok(());
+        }
+        let given = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        let is_write = self.write_token.as_deref().is_some_and(|t| same(t, given));
+        let is_read = self.read_token.as_deref().is_some_and(|t| same(t, given));
+        if is_write || (!write && is_read) {
+            Ok(())
+        } else if is_read {
+            Err(Status::permission_denied("this token can read but not write"))
+        } else if given.is_empty() {
+            Err(Status::unauthenticated("a bearer token is required"))
+        } else {
+            Err(Status::unauthenticated("the token is not accepted"))
+        }
     }
 
     /// Install the algo extension from the official repo
@@ -147,8 +199,20 @@ impl LadybugFlightServer {
     async fn execute(&self, cypher: &str) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
         let db = Arc::clone(&self.db);
         let cypher = cypher.to_string();
+        let allow_raw_writes = self.allow_raw_writes;
         tokio::task::spawn_blocking(move || {
             let conn = lbug::Connection::new(&db).map_err(|e| e.to_string())?;
+            if !allow_raw_writes {
+                // A plain query must be a plain read. Writes go through the `transaction` action, which runs once,
+                // atomically, with bound parameters. `is_read_only()` alone is not enough (it lets `LOAD FROM` read
+                // any file and `COPY ... TO` write one), so the text is checked too.
+                ladygraph::check_plain_query(&cypher).map_err(|m| format!("PERMISSION: {m}"))?;
+                let statement = conn.prepare(&cypher).map_err(|e| e.to_string())?;
+                if !statement.is_read_only() {
+                    return Err("PERMISSION: this server accepts only reads as plain queries; send writes with the \
+                                `transaction` action".to_string());
+                }
+            }
             crate::execute_cypher(&conn, &cypher, CHUNK_SIZE).map_err(|e| e.to_string())
         })
         .await
@@ -273,8 +337,26 @@ impl LadybugFlightServer {
     }
 }
 
+/// Constant-time string comparison, so a wrong token does not reveal how much of it was right.
+fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn transaction_status(e: TransactionError) -> Status {
+    match e {
+        TransactionError::BadRequest(m) => Status::invalid_argument(m),
+        TransactionError::PreconditionFailed(m) => Status::failed_precondition(format!("check failed, nothing was written: {m}")),
+        TransactionError::StatementFailed { index, message } => {
+            Status::aborted(format!("statement {index} failed, nothing was written: {message}"))
+        }
+    }
+}
+
 fn bad_query(e: String) -> Status {
-    if e.contains("empty query") {
+    if let Some(m) = e.strip_prefix("PERMISSION: ") {
+        Status::permission_denied(m.to_string())
+    } else if e.contains("empty query") {
         Status::invalid_argument(e)
     } else {
         Status::internal(e)
@@ -300,8 +382,9 @@ impl FlightService for LadybugFlightServer {
 
     async fn list_flights(
         &self,
-        _request: Request<Criteria>,
+        request: Request<Criteria>,
     ) -> Result<Response<Self::ListFlightsStream>, Status> {
+        self.authorize(&request, false)?;
         let mut infos = Vec::new();
         for (label, cypher) in crate::demo_queries() {
             let (schema, batches) = self.execute(cypher).await.map_err(bad_query)?;
@@ -324,6 +407,7 @@ impl FlightService for LadybugFlightServer {
         &self,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
+        self.authorize(&request, false)?;
         let descriptor = request.into_inner();
         let (cypher, handle) = self.resolve_descriptor_query(&descriptor)?;
         // Schema only: preparing is parse + bind + plan, no execution, so a
@@ -359,6 +443,7 @@ impl FlightService for LadybugFlightServer {
         &self,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<SchemaResult>, Status> {
+        self.authorize(&request, false)?;
         let descriptor = request.into_inner();
         let (cypher, _handle) = self.resolve_descriptor_query(&descriptor)?;
         if let Some(schema) = self.prepare_schema(&cypher).await {
@@ -376,6 +461,7 @@ impl FlightService for LadybugFlightServer {
         &self,
         request: Request<Ticket>,
     ) -> Result<Response<Self::DoGetStream>, Status> {
+        self.authorize(&request, false)?;
         let raw = request.into_inner().ticket.to_vec();
         let handle = decode_ticket_handle(&raw);
         let cypher = match self.lookup(&handle) {
@@ -404,8 +490,32 @@ impl FlightService for LadybugFlightServer {
         &self,
         request: Request<Action>,
     ) -> Result<Response<Self::DoActionStream>, Status> {
+        self.authorize(&request, request.get_ref().r#type == "transaction")?;
         let action = request.into_inner();
         match action.r#type.as_str() {
+            "transaction" => {
+                let parsed = ladygraph::parse_request(&action.body).map_err(transaction_status)?;
+                let db = Arc::clone(&self.db);
+                let lock = Arc::clone(&self.write_lock);
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let _writer = lock.lock().map_err(|_| TransactionError::StatementFailed {
+                        index: 0,
+                        message: "the write lock is poisoned".into(),
+                    })?;
+                    let conn = lbug::Connection::new(&db).map_err(|e| TransactionError::StatementFailed {
+                        index: 0,
+                        message: e.to_string(),
+                    })?;
+                    ladygraph::run_transaction(&conn, parsed)
+                })
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+                let statements = outcome.map_err(transaction_status)?;
+                let body = format!("{{\"ok\": true, \"statements\": {statements}}}");
+                let out: Vec<Result<arrow_flight::Result, Status>> =
+                    vec![Ok(arrow_flight::Result { body: body.into_bytes().into() })];
+                Ok(Response::new(futures::stream::iter(out).boxed()))
+            }
             "CreatePreparedStatement" => {
                 let query = parse_create_prepared_statement_request(&action.body);
                 if query.trim().is_empty() {
@@ -462,9 +572,14 @@ impl FlightService for LadybugFlightServer {
 
     async fn list_actions(
         &self,
-        _request: Request<Empty>,
+        request: Request<Empty>,
     ) -> Result<Response<Self::ListActionsStream>, Status> {
+        self.authorize(&request, false)?;
         let actions = vec![
+            Ok(ActionType {
+                r#type: "transaction".to_string(),
+                description: "Run a JSON list of Cypher statements as one atomic transaction (see ladygraph.rs)".to_string(),
+            }),
             Ok(ActionType {
                 r#type: "CreatePreparedStatement".to_string(),
                 description: "Create a prepared Cypher statement".to_string(),

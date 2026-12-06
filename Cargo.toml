@@ -36,7 +36,7 @@ name = "ladybug-bench-million"
 path = "src/bin/million_rows.rs"
 
 [dependencies]
-lbug = { version = "0.22.1", features = ["arrow"] }
+lbug = { version = "0.23.1", features = ["arrow"] }
 arrow = { version = "55", features = ["prettyprint"] }
 arrow-flight = "55"
 # icebug 13.2.0 speaks arrow 56 (`arrow-array`/`arrow-buffer` 56.x) —
@@ -54,7 +54,7 @@ prost = "0.13"
 uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }   # exact float parsing: a vector must come back bit for bit
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["async_tokio"] }

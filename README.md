@@ -142,3 +142,52 @@ docker run --rm -p 50051:50051 -v ladybug-data:/data \
 
 Env knobs: `FLIGHT_HOST` (default `0.0.0.0` in the image), `FLIGHT_PORT`
 (default `50051`), `LADYBUG_DB` (default `:memory:`).
+
+## LadyGraph additions (this checkout only, not upstream)
+
+This copy adds a way to WRITE safely, which the stock server cannot do (a write ran 2 or 3 times per request, a transaction
+could not span requests, nothing could be bound as a parameter, a failed transaction answered "ok"). Source: `src/ladygraph.rs`,
+with small edits in `server.rs` and `main.rs`. Engine: `lbug` 0.23.1; it must match the Python `ladybug` package.
+
+**Action `transaction`** (Flight `DoAction`, body is JSON). Runs the statements once, in order, on one connection between BEGIN
+and COMMIT, with bound parameters. Any failure rolls everything back and fails the call (`ABORTED`, naming the statement).
+
+```json
+{
+  "check": {"query": "MATCH (m:Meta {key: 'revision'}) RETURN m.value", "equals": "7"},
+  "statements": [
+    {"query": "MATCH (c:Concept {id: $id}) DETACH DELETE c", "params": {"id": "cpt_1"}},
+    {"query": "CREATE (:T {id: $id, tags: $tags, note: $note})", "params": {"id": 1, "tags": ["a", "b"], "note": {"$null": "STRING"}}}
+  ]
+}
+```
+
+- `check` is optional. It runs first, in the same transaction: its first row, first column must equal `equals`, else nothing is
+  written and the call fails (`FAILED_PRECONDITION`). Use it for optimistic concurrency: read a revision, plan, send "only if still R".
+- Writers take turns (a lock in the server), so none is refused the way Ladybug refuses a second writer.
+- Parameter JSON: string, bool, integer (INT64), other number (DOUBLE), array (typed from its elements; empty is STRING[]).
+  `{"$null": "STRING"}` is a typed NULL (INT64, DOUBLE, BOOL, or any with `[]`); `{"$list": "DOUBLE", "values": []}` is a typed list.
+- Floats are parsed exactly (`serde_json` `float_roundtrip`): a vector comes back bit for bit.
+
+**Options**
+
+| Option | Meaning |
+|---|---|
+| `--read-token` / `--write-token` (`LADYGRAPH_READ_TOKEN`, `LADYGRAPH_WRITE_TOKEN`) | `Authorization: Bearer <token>` required on every call. A read token reads; the write token reads and writes. |
+| `--insecure-no-auth` | Without any token the server refuses to listen on a non-loopback address. This opts out. |
+| `--max-message-mb` (default 256) | Largest request or answer. The stock limit is 4 MB, too small for a save with vectors. |
+| `--allow-raw-writes` | The stock behaviour: writes as plain queries. Off by default. |
+
+**Plain queries are read-only.** They must be a single read: quoted values are cut out first, then `LOAD`, `COPY`, `EXPORT`,
+`IMPORT`, `ATTACH`, `INSTALL`, any write, `;` and comments are refused, and `CALL` is allowed only for `show_tables`, `table_info`,
+`db_version` and `show_connection`. (The engine's own read-only check counts `LOAD FROM '<file>'` and `COPY ... TO '<file>'` as reads,
+so it is not enough: with it alone, a reader could read and create files on the server.)
+
+**Not included:** TLS (put a proxy in front) and per-user roles beyond read and write.
+
+**Build on a Mac.** `.cargo/config.toml` is renamed to `.off` (it forces Linux prebuilts). Use
+`LBUG_BUILD_FROM_SOURCE=1 cargo build --release --no-default-features --bin ladybug-flight-server`: about 20 minutes the first
+time, seconds after a Rust-only change. The binary loads Homebrew OpenSSL.
+
+**Client.** `stores/ladybug_flight.py` in LadyGraph (`LadybugFlightStore(uri, read_only=False, headers=...)`). Tests:
+`tests/test_flight_transaction.py` and `tests/test_flight_store_writes.py` there, and `cargo test --release --no-default-features --lib ladygraph` here.

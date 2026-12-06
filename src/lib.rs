@@ -18,6 +18,7 @@ use arrow::array::{RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 pub mod client;
+pub mod ladygraph;
 pub mod server;
 
 pub use client::{query_cypher_flight, query_cypher_flightsql, LadybugClient};
