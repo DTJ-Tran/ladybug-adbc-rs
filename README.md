@@ -1,5 +1,12 @@
 # ladybug-adbc (Rust)
 
+> **This is a fork of [LadybugDB/ladybug-adbc-rs](https://github.com/LadybugDB/ladybug-adbc-rs), maintained for the
+> [GraphIndex](https://github.com/users/DTJ-Tran/projects/4) project.** The README below is the upstream README, and
+> the section [LadyGraph additions](#ladygraph-additions-this-checkout-only-not-upstream) at the end explains how this fork is
+> used by [LadyGraph](https://github.com/DTJ-Tran/ladyGraph): a safe write path (`transaction` action), bearer-token auth, and
+> read-only plain queries. The `ladygraph` branch holds these changes; `main` follows upstream. Like upstream, the crate is
+> licensed MIT (see `Cargo.toml`).
+
 Arrow Flight / ADBC columnar interface for LadybugDB — Rust port of
 [`ladybug-adbc-python`](../ladybug-adbc-python). Serves LadybugDB Cypher
 results as native Arrow columnar batches over gRPC, consumed with the standard
@@ -185,7 +192,7 @@ so it is not enough: with it alone, a reader could read and create files on the 
 
 **Not included:** TLS (put a proxy in front) and per-user roles beyond read and write.
 
-**Build on a Mac.** `.cargo/config.toml` is renamed to `.off` (it forces Linux prebuilts). Use
+**Build on a Mac.** This fork removes upstream's `.cargo/config.toml` (it forces Linux prebuilts; restore it from upstream for Linux builds). Use
 `LBUG_BUILD_FROM_SOURCE=1 cargo build --release --no-default-features --bin ladybug-flight-server`: about 20 minutes the first
 time, seconds after a Rust-only change. The binary loads Homebrew OpenSSL.
 
